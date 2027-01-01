@@ -63,7 +63,7 @@ jobs:
           cp ../config.diff .config
           make defconfig
           cp .config ../report/config.txt
-          grep -E '^CONFIG_PACKAGE_luci-app-.*=y$' .config | tee ../report/plugins.txt
+          grep -E '^CONFIG_PACKAGE_luci-app-[a-zA-Z0-9.-]+=y$' .config | tee ../report/plugins.txt
           scripts/diffconfig.sh > ../report/config.diff
           {
             echo '### LuCI 插件'
@@ -72,6 +72,11 @@ jobs:
           for key in TARGET_rockchip_armv8_DEVICE_widora_mangopi-m28c TARGET_ROOTFS_SQUASHFS PACKAGE_firewall4 PACKAGE_dnsmasq-full PACKAGE_mihomo-meta PACKAGE_nikki PACKAGE_luci-app-nikki PACKAGE_luci-i18n-nikki-zh-cn; do
             grep -Fx "CONFIG_${key}=y" .config || { echo "::error::Missing $key"; exit 1; }
           done
+          for key in KERNEL_DEBUG_INFO_BTF KERNEL_DEBUG_INFO_BTF_MODULES KERNEL_BPF_EVENTS PACKAGE_kmod-sched-core PACKAGE_kmod-sched PACKAGE_kmod-sched-bpf PACKAGE_tc-full PACKAGE_ip-full PACKAGE_ethtool PACKAGE_libbpf PACKAGE_libelf PACKAGE_zlib PACKAGE_ca-bundle PACKAGE_curl PACKAGE_vmlinux-btf PACKAGE_kmod-tcp-bbr PACKAGE_luci-app-ddns PACKAGE_luci-app-filetransfer PACKAGE_luci-app-autoreboot PACKAGE_luci-app-netdata; do
+            grep -Fx "CONFIG_${key}=y" .config || { echo "::error::Missing $key"; exit 1; }
+          done
+          grep -Fx CONFIG_TARGET_ROOTFS_PARTSIZE=900 .config
+          if grep -E '^CONFIG_PACKAGE_(luci-app-honk|honk|honk-geodata|luci-app-nlbwmon)=y$' .config; then exit 1; fi
           mkdir -p files/etc/uci-defaults
           cat > files/etc/uci-defaults/99-zz-m28c <<'EOF'
           #!/bin/sh
@@ -124,7 +129,7 @@ jobs:
           make download -j4
           make -j2
           out=bin/targets/rockchip/armv8
-          for pkg in nikki luci-app-nikki mihomo-meta firewall4; do
+          for pkg in nikki luci-app-nikki mihomo-meta firewall4 tc-full ip-full kmod-sched-bpf kmod-sched-core libbpf1 libelf1 ethtool; do
             grep -h "^$pkg " "$out"/*m28c*.manifest
           done
           mkdir -p ../firmware
