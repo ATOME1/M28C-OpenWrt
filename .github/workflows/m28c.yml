@@ -1,0 +1,158 @@
+name: M28C LEDE
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "首次先选 check 检查配置，build 才会编译固件"
+        type: choice
+        options: [check, build]
+        default: check
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: m28c
+  cancel-in-progress: false
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check private repo and prepare runner
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          test "$PRIVATE" = true || { echo "Use a private repository"; exit 1; }
+          if [[ "$MODE" == build ]]; then
+            # Disposable GitHub-hosted VM only
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib gettext \
+            genisoimage git gperf help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool llvm libnsl-dev ninja-build p7zip-full patch pkgconf python3 python3-pyelftools \
+            python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd xz-utils zlib1g-dev
+          df -h .
+          free -h
+          nproc
+      - name: LEDE and Nikki
+        run: |
+          git clone --depth 1 https://github.com/coolsnowwolf/lede.git lede
+          cd lede
+          grep -q 'Device/widora_mangopi-m28c' target/linux/rockchip/image/armv8.mk
+          echo 'src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main' >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          mkdir -p ../report
+          for path in . feeds/*/; do
+            if [ -e "$path/.git" ]; then echo "$path $(git -C "$path" rev-parse HEAD)"; fi
+          done | tee ../report/revisions.txt
+      - name: Configure and validate M28C
+        run: |
+          cd lede
+          cat > .config <<'EOF'
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          CONFIG_TARGET_rockchip_armv8_DEVICE_widora_mangopi-m28c=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_TARGET_IMAGES_GZIP=y
+          CONFIG_TARGET_ROOTFS_PARTSIZE=512
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          # CONFIG_PACKAGE_firewall is not set
+          CONFIG_PACKAGE_firewall4=y
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_dnsmasq-full=y
+          CONFIG_PACKAGE_dnsmasq_full_nftset=y
+          CONFIG_PACKAGE_mihomo-meta=y
+          CONFIG_PACKAGE_nikki=y
+          CONFIG_PACKAGE_luci-app-nikki=y
+          CONFIG_PACKAGE_luci-i18n-nikki-zh-cn=y
+          EOF
+          make defconfig
+          cp .config ../report/config.txt
+          for key in TARGET_rockchip_armv8_DEVICE_widora_mangopi-m28c TARGET_ROOTFS_SQUASHFS PACKAGE_firewall4 PACKAGE_dnsmasq-full PACKAGE_mihomo-meta PACKAGE_nikki PACKAGE_luci-app-nikki PACKAGE_luci-i18n-nikki-zh-cn; do
+            grep -Fx "CONFIG_${key}=y" .config || { echo "::error::Missing $key"; exit 1; }
+          done
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-zz-m28c <<'EOF'
+          #!/bin/sh
+          uci -q batch <<'UCI' || exit 1
+          set network.lan.proto='static'
+          set network.lan.ipaddr='192.168.10.2'
+          set network.lan.netmask='255.255.255.0'
+          set network.lan.gateway='192.168.10.1'
+          set network.lan.dns='192.168.10.1'
+          set network.lan6='interface'
+          set network.lan6.device='@lan'
+          set network.lan6.proto='dhcpv6'
+          set dhcp.lan='dhcp'
+          set dhcp.lan.interface='lan'
+          set dhcp.lan.ignore='1'
+          set dhcp.lan.dhcpv4='disabled'
+          set dhcp.lan.dhcpv6='disabled'
+          set dhcp.lan.ra='disabled'
+          set dhcp.lan.ndp='disabled'
+          commit network
+          commit dhcp
+          UCI
+          for radio in $(uci -q show wireless | sed -n 's/^wireless\.\([^=]*\)=wifi-device$/\1/p'); do
+            uci set "wireless.$radio.disabled=1"
+          done
+          [ ! -f /etc/config/wireless ] || uci commit wireless
+          exit 0
+          EOF
+          chmod 755 files/etc/uci-defaults/99-zz-m28c
+          sh -n files/etc/uci-defaults/99-zz-m28c
+          cp files/etc/uci-defaults/99-zz-m28c ../report/network.sh
+          df -h .
+          free -h
+          nproc
+      - name: Initial root password
+        if: inputs.mode == 'build'
+        env:
+          ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD }}
+        run: |
+          test -n "$ROOT_PASSWORD" || { echo "::error::Set ROOT_PASSWORD in repository secrets"; exit 1; }
+          cd lede
+          hash=$(printf '%s\n' "$ROOT_PASSWORD" | openssl passwd -6 -stdin)
+          test -n "$hash"
+          umask 077
+          awk -F: -v OFS=: -v h="$hash" '$1=="root"{$2=h;found=1} {print} END{if(!found)exit 1}' package/base-files/files/etc/shadow > files/etc/shadow
+      - name: Build and verify images
+        if: inputs.mode == 'build'
+        run: |
+          cd lede
+          make download -j4
+          make -j2
+          out=bin/targets/rockchip/armv8
+          for pkg in nikki luci-app-nikki mihomo-meta firewall4; do
+            grep -h "^$pkg " "$out"/*m28c*.manifest
+          done
+          mkdir -p ../firmware
+          cp "$out"/*m28c*sysupgrade.img.gz "$out"/*m28c*.manifest ../firmware/
+          cd ../firmware
+          gzip -t *.img.gz
+          sha256sum *.img.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m28c-check
+          path: report/
+          retention-days: 3
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: success() && inputs.mode == 'build'
+        with:
+          name: m28c-firmware
+          path: firmware/
+          retention-days: 3
+          if-no-files-found: error
