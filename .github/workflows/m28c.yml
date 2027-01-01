@@ -1,12 +1,12 @@
-name: M28C LEDE
+name: M28C LEDE Base & ImageBuilder
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "首次先选 check 检查配置，build 才会编译固件"
+        description: "check 仅检查配置，build 编译通用固件与离线 ImageBuilder 并发布到 Releases"
         type: choice
         options: [check, build]
-        default: check
+        default: build
         required: true
       use_cache:
         description: "启用编译缓存（dl、工具链、ccache），取消勾选则从零编译"
@@ -14,9 +14,9 @@ on:
         default: true
         required: false
 permissions:
-  contents: read
+  contents: write
 concurrency:
-  group: m28c
+  group: m28c-base
   cancel-in-progress: false
 jobs:
   firmware:
@@ -29,12 +29,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check private repo and prepare runner
+      - name: Prepare runner
         env:
-          PRIVATE: ${{ github.event.repository.private }}
           MODE: ${{ inputs.mode }}
         run: |
-          test "$PRIVATE" = true || { echo "Use a private repository"; exit 1; }
           if [[ "$MODE" == build ]]; then
             # Disposable GitHub-hosted VM only
             test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -46,7 +44,7 @@ jobs:
             genisoimage git gperf help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
             libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
             libssl-dev libtool llvm libnsl-dev ninja-build p7zip-full patch pkgconf python3 python3-pyelftools \
-            python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd xz-utils zlib1g-dev
+            python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd xz-utils zlib1g-dev zstd
           df -h .
           free -h
           nproc
@@ -75,6 +73,7 @@ jobs:
           if [[ "$USE_CACHE" == true ]]; then
             grep -Fx 'CONFIG_CCACHE=y' .config || { echo "::error::CONFIG_CCACHE was not enabled"; exit 1; }
           fi
+          grep -Fx 'CONFIG_IB=y' .config || { echo "::error::CONFIG_IB was not enabled"; exit 1; }
           cp .config ../report/config.txt
           grep -E '^CONFIG_PACKAGE_luci-app-[a-zA-Z0-9.-]+=y$' .config | tee ../report/plugins.txt
           scripts/diffconfig.sh > ../report/config.diff
@@ -82,7 +81,7 @@ jobs:
             echo '### LuCI 插件'
             sed 's/^CONFIG_PACKAGE_/- /;s/=y$//' ../report/plugins.txt
           } >> "$GITHUB_STEP_SUMMARY"
-          for key in TARGET_rockchip_armv8_DEVICE_widora_mangopi-m28c TARGET_ROOTFS_SQUASHFS PACKAGE_firewall4 PACKAGE_dnsmasq-full PACKAGE_mihomo-meta PACKAGE_nikki PACKAGE_luci-app-nikki PACKAGE_luci-i18n-nikki-zh-cn; do
+          for key in TARGET_rockchip_armv8_DEVICE_widora_mangopi-m28c TARGET_ROOTFS_SQUASHFS IB PACKAGE_firewall4 PACKAGE_dnsmasq-full PACKAGE_mihomo-meta PACKAGE_nikki PACKAGE_luci-app-nikki PACKAGE_luci-i18n-nikki-zh-cn; do
             grep -Fx "CONFIG_${key}=y" .config || { echo "::error::Missing $key"; exit 1; }
           done
           for key in KERNEL_DEBUG_INFO_BTF KERNEL_DEBUG_INFO_BTF_MODULES KERNEL_BPF_EVENTS PACKAGE_kmod-sched-core PACKAGE_kmod-sched PACKAGE_kmod-sched-bpf PACKAGE_tc-full PACKAGE_ip-full PACKAGE_ethtool PACKAGE_libbpf PACKAGE_libelf PACKAGE_zlib PACKAGE_ca-bundle PACKAGE_curl PACKAGE_vmlinux-btf PACKAGE_kmod-tcp-bbr PACKAGE_luci-app-ddns PACKAGE_luci-app-filetransfer PACKAGE_luci-app-autoreboot PACKAGE_luci-app-netdata; do
@@ -90,51 +89,9 @@ jobs:
           done
           grep -Fx CONFIG_TARGET_ROOTFS_PARTSIZE=900 .config
           if grep -E '^CONFIG_PACKAGE_(luci-app-honk|honk|honk-geodata|luci-app-nlbwmon)=y$' .config; then exit 1; fi
-          mkdir -p files/etc/uci-defaults
-          cat > files/etc/uci-defaults/99-zz-m28c <<'EOF'
-          #!/bin/sh
-          uci -q batch <<'UCI' || exit 1
-          set network.lan.proto='static'
-          set network.lan.ipaddr='192.168.10.2'
-          set network.lan.netmask='255.255.255.0'
-          set network.lan.gateway='192.168.10.1'
-          set network.lan.dns='192.168.10.1'
-          set network.lan6='interface'
-          set network.lan6.device='@lan'
-          set network.lan6.proto='dhcpv6'
-          set dhcp.lan='dhcp'
-          set dhcp.lan.interface='lan'
-          set dhcp.lan.ignore='1'
-          set dhcp.lan.dhcpv4='disabled'
-          set dhcp.lan.dhcpv6='disabled'
-          set dhcp.lan.ra='disabled'
-          set dhcp.lan.ndp='disabled'
-          commit network
-          commit dhcp
-          UCI
-          for radio in $(uci -q show wireless | sed -n 's/^wireless\.\([^=]*\)=wifi-device$/\1/p'); do
-            uci set "wireless.$radio.disabled=1"
-          done
-          [ ! -f /etc/config/wireless ] || uci commit wireless
-          exit 0
-          EOF
-          chmod 755 files/etc/uci-defaults/99-zz-m28c
-          sh -n files/etc/uci-defaults/99-zz-m28c
-          cp files/etc/uci-defaults/99-zz-m28c ../report/network.sh
           df -h .
           free -h
           nproc
-      - name: Initial root password
-        if: inputs.mode == 'build'
-        env:
-          ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD }}
-        run: |
-          test -n "$ROOT_PASSWORD" || { echo "::error::Set ROOT_PASSWORD in repository secrets"; exit 1; }
-          cd lede
-          hash=$(printf '%s\n' "$ROOT_PASSWORD" | openssl passwd -6 -stdin)
-          test -n "$hash"
-          umask 077
-          awk -F: -v OFS=: -v h="$hash" '$1=="root"{$2=h;found=1} {print} END{if(!found)exit 1}' package/base-files/files/etc/shadow > files/etc/shadow
       - name: Compute cache keys
         id: cache-keys
         if: inputs.mode == 'build' && inputs.use_cache
@@ -192,6 +149,7 @@ jobs:
           CCACHE_DIR="$PWD/lede/.ccache" ccache -z
           {
             echo '### 编译缓存状态'
+            echo "- CPU 核数: $(nproc)"
             echo "- dl 缓存: ${DL_HIT:-miss}"
             echo "- 工具链缓存: $( [[ "$TC_HIT" == true ]] && echo hit || echo miss )"
             echo "- ccache 缓存: ${CC_HIT:-miss}"
@@ -200,7 +158,7 @@ jobs:
         if: inputs.mode == 'build'
         run: |
           cd lede
-          make download -j4
+          make download -j8
       - name: Save dl cache
         if: inputs.mode == 'build' && inputs.use_cache && steps.cache-dl.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -217,8 +175,9 @@ jobs:
           CCACHE_SLOPPINESS: file_macro,locale,time_macros
         run: |
           cd lede
-          make tools/install -j2
-          make toolchain/install -j2
+          JOBS=$(nproc)
+          make tools/install -j"$JOBS"
+          make toolchain/install -j"$JOBS"
           ls -la staging_dir/host/stamp/.tools_* staging_dir/toolchain-*/stamp/.toolchain_* 2>/dev/null || true
       - name: Save toolchain cache
         if: inputs.mode == 'build' && inputs.use_cache && steps.cache-toolchain.outputs.cache-hit != 'true'
@@ -228,7 +187,7 @@ jobs:
             lede/staging_dir/host
             lede/staging_dir/toolchain-*
           key: m28c-toolchain-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}
-      - name: Build and verify images
+      - name: Build and verify base images and ImageBuilder
         id: build-images
         if: inputs.mode == 'build'
         env:
@@ -240,7 +199,8 @@ jobs:
           CCACHE_SLOPPINESS: file_macro,locale,time_macros
         run: |
           cd lede
-          make -j2
+          JOBS=$(nproc)
+          make -j"$JOBS"
           if [[ "$USE_CACHE" == true ]]; then
             (staging_dir/host/bin/ccache -s || ccache -s || true) | tee ../report/ccache.txt
           fi
@@ -249,11 +209,20 @@ jobs:
           for pkg in nikki luci-app-nikki mihomo-meta firewall4 tc-full ip-full kmod-sched-bpf kmod-sched-core libbpf1 libelf1 ethtool; do
             grep -h "^$pkg " "$out"/*m28c*.manifest
           done
-          mkdir -p ../firmware
-          cp "$out"/*m28c*sysupgrade.img.gz "$out"/*m28c*.manifest ../firmware/
-          cd ../firmware
-          shopt -s nullglob
+          mkdir -p ../release
+          shopt -s nullglob nocaseglob
+          ib_files=("$out"/*imagebuilder*.tar.*)
+          shopt -u nocaseglob
+          test "${#ib_files[@]}" -gt 0 || { echo "::error::No ImageBuilder archive found in $out"; ls -la "$out"; exit 1; }
+          cp "$out"/*m28c*sysupgrade.img.gz "$out"/*m28c*.manifest "${ib_files[@]}" ../release/
+          # Export base package list & explicitly disabled packages for downstream ImageBuilder
+          awk '$1 != "kernel" {print $1}' "$out"/*m28c*.manifest | sort -u > ../release/base-packages.txt
+          sed -n 's/^# CONFIG_PACKAGE_\([^ ]*\) is not set$/-\1/p' ../config.diff | sort -u > ../release/disabled-packages.txt
+          cd ../release
           imgs=(*.img.gz)
+          shopt -s nocaseglob
+          ib_names=(*imagebuilder*.tar.*)
+          shopt -u nocaseglob
           test "${#imgs[@]}" -gt 0 || { echo "::error::No sysupgrade .img.gz found"; exit 1; }
           for img in "${imgs[@]}"; do
             test -s "$img" || { echo "::error::Empty image $img"; exit 1; }
@@ -269,7 +238,7 @@ jobs:
               exit 1
             fi
           done
-          sha256sum "${imgs[@]}" > SHA256SUMS
+          sha256sum "${imgs[@]}" "${ib_names[@]}" base-packages.txt disabled-packages.txt > SHA256SUMS
           ls -lh
       - name: Save ccache
         if: (success() || failure()) && inputs.mode == 'build' && inputs.use_cache && (steps.build-images.outcome == 'success' || steps.build-images.outcome == 'failure')
@@ -277,6 +246,30 @@ jobs:
         with:
           path: lede/.ccache
           key: m28c-ccache-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}-${{ github.run_id }}
+      - name: Publish Release (ImageBuilder & Base Firmware)
+        if: success() && inputs.mode == 'build'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "## MangoPi M28C LEDE Generic Base & ImageBuilder"
+            echo ""
+            echo "- Workflow Run: #${GITHUB_RUN_NUMBER}"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Contains generic base firmware (no personal password or custom LAN script) and standalone ImageBuilder."
+            echo ""
+            echo "### Revisions"
+            echo '```text'
+            cat report/revisions.txt
+            echo '```'
+          } > report/release-notes.md
+          if gh release view latest >/dev/null 2>&1; then
+            gh release delete latest --yes --cleanup-tag
+          fi
+          gh release create latest release/* \
+            --target "$GITHUB_SHA" \
+            --title "M28C Base & ImageBuilder (#${GITHUB_RUN_NUMBER})" \
+            --notes-file report/release-notes.md
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -284,10 +277,3 @@ jobs:
           path: report/
           retention-days: 3
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: success() && inputs.mode == 'build'
-        with:
-          name: m28c-firmware
-          path: firmware/
-          retention-days: 3
-          if-no-files-found: error
