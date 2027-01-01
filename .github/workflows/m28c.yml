@@ -8,6 +8,11 @@ on:
         options: [check, build]
         default: check
         required: true
+      use_cache:
+        description: "启用编译缓存（dl、工具链、ccache），取消勾选则从零编译"
+        type: boolean
+        default: true
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -58,10 +63,18 @@ jobs:
             if [ -e "$path/.git" ]; then echo "$path $(git -C "$path" rev-parse HEAD)"; fi
           done | tee ../report/revisions.txt
       - name: Configure and validate M28C
+        env:
+          USE_CACHE: ${{ inputs.use_cache }}
         run: |
           cd lede
           cp ../config.diff .config
+          if [[ "$USE_CACHE" == true ]]; then
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+          fi
           make defconfig
+          if [[ "$USE_CACHE" == true ]]; then
+            grep -Fx 'CONFIG_CCACHE=y' .config || { echo "::error::CONFIG_CCACHE was not enabled"; exit 1; }
+          fi
           cp .config ../report/config.txt
           grep -E '^CONFIG_PACKAGE_luci-app-[a-zA-Z0-9.-]+=y$' .config | tee ../report/plugins.txt
           scripts/diffconfig.sh > ../report/config.diff
@@ -122,12 +135,116 @@ jobs:
           test -n "$hash"
           umask 077
           awk -F: -v OFS=: -v h="$hash" '$1=="root"{$2=h;found=1} {print} END{if(!found)exit 1}' package/base-files/files/etc/shadow > files/etc/shadow
-      - name: Build and verify images
+      - name: Compute cache keys
+        id: cache-keys
+        if: inputs.mode == 'build' && inputs.use_cache
+        run: |
+          toolchain_hash=$( (
+            echo "ubuntu-24.04"
+            git -C lede ls-tree -r HEAD tools toolchain include rules.mk target/linux/rockchip/Makefile
+            grep -E '^CONFIG_(TARGET_rockchip|TARGET_ARCH|ARCH=|LIBC|USE_MUSL|USE_GLIBC|GCC_VERSION|BINUTILS_VERSION|TOOLCHAIN|CCACHE|DEVEL|KERNEL_DEBUG_INFO|BPF|TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_EXT4FS|TARGET_IMAGES_GZIP)' lede/.config | sort
+          ) | sha256sum | awk '{print substr($1,1,16)}' )
+          dl_hash=$( (
+            cat report/revisions.txt
+            sha256sum config.diff
+          ) | sha256sum | awk '{print substr($1,1,16)}' )
+          echo "toolchain_hash=$toolchain_hash" | tee -a "$GITHUB_OUTPUT"
+          echo "dl_hash=$dl_hash" | tee -a "$GITHUB_OUTPUT"
+      - name: Restore dl cache
+        id: cache-dl
+        if: inputs.mode == 'build' && inputs.use_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: lede/dl
+          key: m28c-dl-${{ runner.os }}-${{ steps.cache-keys.outputs.dl_hash }}
+          restore-keys: |
+            m28c-dl-${{ runner.os }}-
+      - name: Restore toolchain cache
+        id: cache-toolchain
+        if: inputs.mode == 'build' && inputs.use_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            lede/staging_dir/host
+            lede/staging_dir/toolchain-*
+          key: m28c-toolchain-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}
+      - name: Restore ccache
+        id: cache-ccache
+        if: inputs.mode == 'build' && inputs.use_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: lede/.ccache
+          key: m28c-ccache-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}-${{ github.run_id }}
+          restore-keys: |
+            m28c-ccache-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}-
+      - name: Prepare restored caches
+        if: inputs.mode == 'build' && inputs.use_cache
+        env:
+          DL_HIT: ${{ steps.cache-dl.outputs.cache-matched-key }}
+          TC_HIT: ${{ steps.cache-toolchain.outputs.cache-hit }}
+          CC_HIT: ${{ steps.cache-ccache.outputs.cache-matched-key }}
+        run: |
+          if [[ "$TC_HIT" == true ]]; then
+            find lede/staging_dir/host/stamp lede/staging_dir/toolchain-*/stamp -type f -exec touch {} + 2>/dev/null || true
+          fi
+          mkdir -p lede/.ccache
+          CCACHE_DIR="$PWD/lede/.ccache" ccache -M 3G
+          CCACHE_DIR="$PWD/lede/.ccache" ccache -z
+          {
+            echo '### 编译缓存状态'
+            echo "- dl 缓存: ${DL_HIT:-miss}"
+            echo "- 工具链缓存: $( [[ "$TC_HIT" == true ]] && echo hit || echo miss )"
+            echo "- ccache 缓存: ${CC_HIT:-miss}"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Download sources
         if: inputs.mode == 'build'
         run: |
           cd lede
           make download -j4
+      - name: Save dl cache
+        if: inputs.mode == 'build' && inputs.use_cache && steps.cache-dl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: lede/dl
+          key: m28c-dl-${{ runner.os }}-${{ steps.cache-keys.outputs.dl_hash }}
+      - name: Build host tools and toolchain
+        if: inputs.mode == 'build' && (!inputs.use_cache || steps.cache-toolchain.outputs.cache-hit != 'true')
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/lede/.ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: "1"
+          CCACHE_COMPRESSLEVEL: "6"
+          CCACHE_SLOPPINESS: file_macro,locale,time_macros
+        run: |
+          cd lede
+          make tools/install -j2
+          make toolchain/install -j2
+          ls -la staging_dir/host/stamp/.tools_* staging_dir/toolchain-*/stamp/.toolchain_* 2>/dev/null || true
+      - name: Save toolchain cache
+        if: inputs.mode == 'build' && inputs.use_cache && steps.cache-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            lede/staging_dir/host
+            lede/staging_dir/toolchain-*
+          key: m28c-toolchain-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}
+      - name: Build and verify images
+        id: build-images
+        if: inputs.mode == 'build'
+        env:
+          USE_CACHE: ${{ inputs.use_cache }}
+          CCACHE_DIR: ${{ github.workspace }}/lede/.ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: "1"
+          CCACHE_COMPRESSLEVEL: "6"
+          CCACHE_SLOPPINESS: file_macro,locale,time_macros
+        run: |
+          cd lede
           make -j2
+          if [[ "$USE_CACHE" == true ]]; then
+            (staging_dir/host/bin/ccache -s || ccache -s || true) | tee ../report/ccache.txt
+          fi
+          df -h .
           out=bin/targets/rockchip/armv8
           for pkg in nikki luci-app-nikki mihomo-meta firewall4 tc-full ip-full kmod-sched-bpf kmod-sched-core libbpf1 libelf1 ethtool; do
             grep -h "^$pkg " "$out"/*m28c*.manifest
@@ -135,8 +252,31 @@ jobs:
           mkdir -p ../firmware
           cp "$out"/*m28c*sysupgrade.img.gz "$out"/*m28c*.manifest ../firmware/
           cd ../firmware
-          gzip -t *.img.gz
-          sha256sum *.img.gz > SHA256SUMS
+          shopt -s nullglob
+          imgs=(*.img.gz)
+          test "${#imgs[@]}" -gt 0 || { echo "::error::No sysupgrade .img.gz found"; exit 1; }
+          for img in "${imgs[@]}"; do
+            test -s "$img" || { echo "::error::Empty image $img"; exit 1; }
+            rc=0
+            msg=$(gzip -t "$img" 2>&1) || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "gzip OK: $img"
+            elif [ "$rc" -eq 2 ] && printf '%s\n' "$msg" | grep -Fq 'decompression OK, trailing garbage ignored'; then
+              echo "gzip OK (OpenWrt metadata): $img"
+            else
+              printf '%s\n' "$msg" >&2
+              echo "::error::gzip verification failed for $img (exit $rc)"
+              exit 1
+            fi
+          done
+          sha256sum "${imgs[@]}" > SHA256SUMS
+          ls -lh
+      - name: Save ccache
+        if: (success() || failure()) && inputs.mode == 'build' && inputs.use_cache && (steps.build-images.outcome == 'success' || steps.build-images.outcome == 'failure')
+        uses: actions/cache/save@v4
+        with:
+          path: lede/.ccache
+          key: m28c-ccache-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
