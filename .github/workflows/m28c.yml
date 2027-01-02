@@ -13,6 +13,11 @@ on:
         type: boolean
         default: true
         required: false
+      mimic_tag:
+        description: "hack3ric/mimic 版本标签（填 latest 自动获取最新稳定版）"
+        type: string
+        default: "latest"
+        required: false
 permissions:
   contents: write
 concurrency:
@@ -40,11 +45,12 @@ jobs:
           fi
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib gettext \
-            genisoimage git gperf help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves flex gawk gcc-multilib g++-multilib gettext \
+            genisoimage git gperf help2man intltool jq kmod libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
             libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
             libssl-dev libtool llvm libnsl-dev ninja-build p7zip-full patch pkgconf python3 python3-pyelftools \
             python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd xz-utils zlib1g-dev zstd
+          sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
           df -h .
           free -h
           nproc
@@ -240,6 +246,103 @@ jobs:
           done
           sha256sum "${imgs[@]}" "${ib_names[@]}" base-packages.txt disabled-packages.txt > SHA256SUMS
           ls -lh
+      - name: Build Mimic CLI and mimic.ko (kfunc, matching kernel ABI)
+        id: build-mimic
+        if: inputs.mode == 'build'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIMIC_TAG_INPUT: ${{ inputs.mimic_tag }}
+          CCACHE_DIR: ${{ github.workspace }}/lede/.ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: "1"
+          CCACHE_COMPRESSLEVEL: "6"
+          CCACHE_SLOPPINESS: file_macro,locale,time_macros
+        run: |
+          if [ -z "$MIMIC_TAG_INPUT" ] || [ "$MIMIC_TAG_INPUT" = "latest" ]; then
+            MIMIC_TAG=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/hack3ric/mimic/releases/latest | jq -r '.tag_name')
+          else
+            MIMIC_TAG="$MIMIC_TAG_INPUT"
+          fi
+          test -n "$MIMIC_TAG" && test "$MIMIC_TAG" != "null" || { echo "::error::Failed to resolve Mimic tag"; exit 1; }
+          echo "Building Mimic tag: $MIMIC_TAG"
+
+          LEDE_DIR="$PWD/lede"
+          JOBS=$(nproc)
+          (
+            cd "$LEDE_DIR"
+            for pkg in zlib elfutils libbpf argp-standalone; do
+              make "package/${pkg}/download" -j4
+              make "package/${pkg}/compile" -j"$JOBS"
+            done
+          )
+
+          LINUX_DIR=$(find "$LEDE_DIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8" -mindepth 1 -maxdepth 1 -type d -name 'linux-*' | head -n1)
+          test -d "$LINUX_DIR" || { echo "::error::Kernel build dir not found"; exit 1; }
+          vermagic=$(cat "$LINUX_DIR/.vermagic")
+          test -n "$vermagic" || { echo "::error::Empty kernel .vermagic"; exit 1; }
+          grep -Fq "$vermagic" release/*m28c*.manifest || { echo "::error::vermagic $vermagic not found in base manifest"; exit 1; }
+
+          rm -rf mimic-src
+          git clone --depth 1 --branch "$MIMIC_TAG" https://github.com/hack3ric/mimic.git mimic-src
+          MIMIC_DIR="$PWD/mimic-src"
+          TOOLCHAIN_BIN=$(find "$LEDE_DIR/staging_dir" -maxdepth 2 -type d -path '*/toolchain-aarch64_generic_*/bin' | head -n1)
+          TARGET_STAGING="$LEDE_DIR/staging_dir/target-aarch64_generic_musl"
+          export STAGING_DIR="$LEDE_DIR/staging_dir"
+          export PATH="$TOOLCHAIN_BIN:$LEDE_DIR/staging_dir/host/bin:$PATH"
+          TARGET_CROSS="aarch64-openwrt-linux-musl-"
+
+          BPFTOOL_BIN=$(command -v bpftool || find /usr/lib/linux-tools* -name bpftool -type f -executable 2>/dev/null | head -n1 || true)
+          if [ -z "$BPFTOOL_BIN" ]; then
+            make -C "$LINUX_DIR/tools/bpf/bpftool" -j"$JOBS"
+            BPFTOOL_BIN="$LINUX_DIR/tools/bpf/bpftool/bpftool"
+          fi
+          "$BPFTOOL_BIN" version
+
+          PAHOLE_BIN=$(command -v pahole)
+          echo "Using pahole: $PAHOLE_BIN ($($PAHOLE_BIN --version))"
+          make -C "$LINUX_DIR" \
+            ARCH=arm64 \
+            CROSS_COMPILE="$TARGET_CROSS" \
+            M="$MIMIC_DIR/kmod" \
+            CHECKSUM_HACK=kfunc \
+            PAHOLE="$PAHOLE_BIN" \
+            modules
+          test -s "$MIMIC_DIR/kmod/mimic.ko"
+          modinfo "$MIMIC_DIR/kmod/mimic.ko" | tee report/modinfo.txt
+          krel=$(awk '/^kernel /{split($3,a,"~"); print a[1]; exit}' release/*m28c*.manifest)
+          test -n "$krel"
+          modinfo -F vermagic "$MIMIC_DIR/kmod/mimic.ko" | grep -Fq "${krel} " || { echo "::error::mimic.ko kernel release mismatch (expected ${krel})"; exit 1; }
+          modinfo -F vermagic "$MIMIC_DIR/kmod/mimic.ko" | grep -Fq 'aarch64' || { echo "::error::mimic.ko is not aarch64"; exit 1; }
+          readelf -S "$MIMIC_DIR/kmod/mimic.ko" | grep -F '.BTF'
+
+          env \
+            CFLAGS="-Os -I${TARGET_STAGING}/usr/include" \
+            LDFLAGS="-L${TARGET_STAGING}/usr/lib -Wl,-rpath-link=${TARGET_STAGING}/usr/lib" \
+            BPF_CFLAGS="-I${TARGET_STAGING}/usr/include" \
+            make -C "$MIMIC_DIR" build-cli \
+              MODE=release \
+              CC="${TARGET_CROSS}gcc" \
+              BPF_CC=clang \
+              BPFTOOL="$BPFTOOL_BIN" \
+              CHECKSUM_HACK=kfunc \
+              USE_LIBXDP=0 \
+              ARGP_STANDALONE=1 \
+              RUNTIME_DIR=/var/run/mimic
+          test -s "$MIMIC_DIR/out/mimic"
+          file "$MIMIC_DIR/out/mimic" | tee report/mimic-file.txt
+          readelf -d "$MIMIC_DIR/out/mimic" | grep NEEDED | tee report/mimic-needed.txt
+
+          cp "$MIMIC_DIR/out/mimic" "$MIMIC_DIR/kmod/mimic.ko" report/modinfo.txt release/
+          printf '%s\n' "$vermagic" > release/vermagic.txt
+          printf '%s\n' "$MIMIC_TAG" > release/mimic-version.txt
+          (
+            cd release
+            sha256sum mimic mimic.ko vermagic.txt mimic-version.txt >> SHA256SUMS
+            ls -lh
+          )
       - name: Save ccache
         if: (success() || failure()) && inputs.mode == 'build' && inputs.use_cache && (steps.build-images.outcome == 'success' || steps.build-images.outcome == 'failure')
         uses: actions/cache/save@v4
@@ -256,7 +359,8 @@ jobs:
             echo ""
             echo "- Workflow Run: #${GITHUB_RUN_NUMBER}"
             echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Contains generic base firmware (no personal password or custom LAN script) and standalone ImageBuilder."
+            echo "- Mimic (kfunc): \`$(cat release/mimic-version.txt)\` (kernel vermagic: \`$(cat release/vermagic.txt)\`)"
+            echo "- Contains generic base firmware (no personal password or custom LAN script), standalone ImageBuilder, and ABI-matched Mimic CLI + kmod."
             echo ""
             echo "### Revisions"
             echo '```text'

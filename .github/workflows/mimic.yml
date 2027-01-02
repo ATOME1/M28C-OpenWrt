@@ -8,9 +8,9 @@ on:
         default: "2ef57e908042112dc4eeb59ff81712e7397dfd88"
         required: false
       mimic_tag:
-        description: "hack3ric/mimic 版本标签"
+        description: "hack3ric/mimic 版本标签（填 latest 自动获取最新稳定版）"
         type: string
-        default: "v0.7.2"
+        default: "latest"
         required: true
       expected_vermagic:
         description: "期望匹配的内核 vermagic 哈希（留空则跳过强制比对）"
@@ -40,7 +40,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
             bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves flex gawk gcc-multilib g++-multilib gettext \
-            genisoimage git gperf help2man intltool kmod libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
+            genisoimage git gperf help2man intltool jq kmod libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
             libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
             libssl-dev libtool llvm libnsl-dev ninja-build p7zip-full patch pkgconf python3 python3-pyelftools \
             python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd xz-utils zlib1g-dev zstd
@@ -170,9 +170,21 @@ jobs:
             make "package/${pkg}/compile" -j"$JOBS"
           done
       - name: Build Mimic CLI (musl aarch64) and mimic.ko (kfunc)
+        id: build-mimic
         env:
-          MIMIC_TAG: ${{ inputs.mimic_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIMIC_TAG_INPUT: ${{ inputs.mimic_tag }}
         run: |
+          if [ -z "$MIMIC_TAG_INPUT" ] || [ "$MIMIC_TAG_INPUT" = "latest" ]; then
+            MIMIC_TAG=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/hack3ric/mimic/releases/latest | jq -r '.tag_name')
+          else
+            MIMIC_TAG="$MIMIC_TAG_INPUT"
+          fi
+          test -n "$MIMIC_TAG" && test "$MIMIC_TAG" != "null" || { echo "::error::Failed to resolve Mimic tag"; exit 1; }
+          echo "mimic_tag=$MIMIC_TAG" >> "$GITHUB_OUTPUT"
           git clone --depth 1 --branch "$MIMIC_TAG" https://github.com/hack3ric/mimic.git mimic-src
           MIMIC_DIR="$PWD/mimic-src"
           LEDE_DIR="$PWD/lede"
@@ -234,7 +246,7 @@ jobs:
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MIMIC_TAG: ${{ inputs.mimic_tag }}
+          MIMIC_TAG: ${{ steps.build-mimic.outputs.mimic_tag }}
         run: |
           tag="mimic-${MIMIC_TAG}"
           {
