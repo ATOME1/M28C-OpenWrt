@@ -1,0 +1,259 @@
+name: M28C Mimic CLI & kmod (kfunc)
+on:
+  workflow_dispatch:
+    inputs:
+      lede_commit:
+        description: "与当前固件完全一致的 LEDE 提交 SHA（留空则用最新 main）"
+        type: string
+        default: "2ef57e908042112dc4eeb59ff81712e7397dfd88"
+        required: false
+      mimic_tag:
+        description: "hack3ric/mimic 版本标签"
+        type: string
+        default: "v0.7.2"
+        required: true
+      expected_vermagic:
+        description: "期望匹配的内核 vermagic 哈希（留空则跳过强制比对）"
+        type: string
+        default: "40f106d385ad4c72c0711eead4672988"
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: m28c-mimic
+  cancel-in-progress: false
+jobs:
+  build-mimic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare runner
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves flex gawk gcc-multilib g++-multilib gettext \
+            genisoimage git gperf help2man intltool kmod libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool llvm libnsl-dev ninja-build p7zip-full patch pkgconf python3 python3-pyelftools \
+            python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd xz-utils zlib1g-dev zstd
+          sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
+          which clang pahole bpftool || true
+          nproc
+      - name: Checkout exact LEDE commit and feeds
+        env:
+          LEDE_COMMIT: ${{ inputs.lede_commit }}
+        run: |
+          mkdir -p lede
+          cd lede
+          git init
+          git remote add origin https://github.com/coolsnowwolf/lede.git
+          if [ -n "$LEDE_COMMIT" ]; then
+            git fetch --depth 1 origin "$LEDE_COMMIT"
+            git checkout FETCH_HEAD
+          else
+            git fetch --depth 1 origin master
+            git checkout FETCH_HEAD
+          fi
+          echo "LEDE HEAD: $(git rev-parse HEAD)"
+          echo 'src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main' >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          mkdir -p ../report
+          for path in . feeds/*/; do
+            if [ -e "$path/.git" ]; then echo "$path $(git -C "$path" rev-parse HEAD)"; fi
+          done | tee ../report/revisions.txt
+      - name: Configure M28C (matching base build)
+        run: |
+          cd lede
+          cp ../config.diff .config
+          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+          make defconfig
+          grep -Fx 'CONFIG_CCACHE=y' .config
+          grep -Fx 'CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config
+          grep -Fx 'CONFIG_KERNEL_DEBUG_INFO_BTF_MODULES=y' .config
+      - name: Compute cache keys (compatible with m28c.yml)
+        id: cache-keys
+        run: |
+          toolchain_hash=$( (
+            echo "ubuntu-24.04"
+            git -C lede ls-tree -r HEAD tools toolchain include rules.mk target/linux/rockchip/Makefile
+            grep -E '^CONFIG_(TARGET_rockchip|TARGET_ARCH|ARCH=|LIBC|USE_MUSL|USE_GLIBC|GCC_VERSION|BINUTILS_VERSION|TOOLCHAIN|CCACHE|DEVEL|KERNEL_DEBUG_INFO|BPF|TARGET_ROOTFS_SQUASHFS|TARGET_ROOTFS_EXT4FS|TARGET_IMAGES_GZIP)' lede/.config | sort
+          ) | sha256sum | awk '{print substr($1,1,16)}' )
+          dl_hash=$( (
+            cat report/revisions.txt
+            sha256sum config.diff
+          ) | sha256sum | awk '{print substr($1,1,16)}' )
+          echo "toolchain_hash=$toolchain_hash" | tee -a "$GITHUB_OUTPUT"
+          echo "dl_hash=$dl_hash" | tee -a "$GITHUB_OUTPUT"
+      - name: Restore dl cache
+        id: cache-dl
+        uses: actions/cache/restore@v4
+        with:
+          path: lede/dl
+          key: m28c-dl-${{ runner.os }}-${{ steps.cache-keys.outputs.dl_hash }}
+          restore-keys: |
+            m28c-dl-${{ runner.os }}-
+      - name: Restore toolchain cache
+        id: cache-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            lede/staging_dir/host
+            lede/staging_dir/toolchain-*
+          key: m28c-toolchain-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}
+      - name: Restore ccache
+        id: cache-ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: lede/.ccache
+          key: m28c-ccache-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}-${{ github.run_id }}
+          restore-keys: |
+            m28c-ccache-${{ runner.os }}-${{ steps.cache-keys.outputs.toolchain_hash }}-
+      - name: Prepare restored caches
+        env:
+          DL_HIT: ${{ steps.cache-dl.outputs.cache-matched-key }}
+          TC_HIT: ${{ steps.cache-toolchain.outputs.cache-hit }}
+          CC_HIT: ${{ steps.cache-ccache.outputs.cache-matched-key }}
+        run: |
+          if [[ "$TC_HIT" == true ]]; then
+            find lede/staging_dir/host/stamp lede/staging_dir/toolchain-*/stamp -type f -exec touch {} + 2>/dev/null || true
+          fi
+          mkdir -p lede/.ccache
+          CCACHE_DIR="$PWD/lede/.ccache" ccache -M 3G
+          CCACHE_DIR="$PWD/lede/.ccache" ccache -z
+          echo "dl=${DL_HIT:-miss} toolchain=${TC_HIT:-miss} ccache=${CC_HIT:-miss}"
+      - name: Build tools/toolchain if cache missed
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/lede/.ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: "1"
+          CCACHE_COMPRESSLEVEL: "6"
+          CCACHE_SLOPPINESS: file_macro,locale,time_macros
+        run: |
+          cd lede
+          JOBS=$(nproc)
+          make tools/install -j"$JOBS"
+          make toolchain/install -j"$JOBS"
+      - name: Build exact kernel tree and Mimic target libraries
+        env:
+          EXPECTED_VERMAGIC: ${{ inputs.expected_vermagic }}
+          CCACHE_DIR: ${{ github.workspace }}/lede/.ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: "1"
+          CCACHE_COMPRESSLEVEL: "6"
+          CCACHE_SLOPPINESS: file_macro,locale,time_macros
+        run: |
+          cd lede
+          JOBS=$(nproc)
+          make target/linux/download -j8
+          make target/linux/compile -j"$JOBS"
+          LINUX_DIR=$(find build_dir/target-aarch64_generic_musl/linux-rockchip_armv8 -maxdepth 1 -type d -name 'linux-*' | head -n1)
+          test -d "$LINUX_DIR"
+          vermagic=$(cat "$LINUX_DIR/.vermagic")
+          echo "Built kernel dir: $LINUX_DIR"
+          echo "Built .vermagic:  $vermagic"
+          if [ -n "$EXPECTED_VERMAGIC" ]; then
+            test "$vermagic" = "$EXPECTED_VERMAGIC" || { echo "::error::vermagic mismatch: got $vermagic expected $EXPECTED_VERMAGIC"; exit 1; }
+          fi
+          # Build target libraries required to link mimic CLI (libbpf, libelf, zlib, argp-standalone)
+          for pkg in zlib elfutils libbpf argp-standalone; do
+            make "package/${pkg}/download" -j4
+            make "package/${pkg}/compile" -j"$JOBS"
+          done
+      - name: Build Mimic CLI (musl aarch64) and mimic.ko (kfunc)
+        env:
+          MIMIC_TAG: ${{ inputs.mimic_tag }}
+        run: |
+          git clone --depth 1 --branch "$MIMIC_TAG" https://github.com/hack3ric/mimic.git mimic-src
+          MIMIC_DIR="$PWD/mimic-src"
+          LEDE_DIR="$PWD/lede"
+          LINUX_DIR=$(find "$LEDE_DIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8" -maxdepth 1 -type d -name 'linux-*' | head -n1)
+          TOOLCHAIN_BIN=$(find "$LEDE_DIR/staging_dir" -maxdepth 2 -type d -path '*/toolchain-aarch64_generic_*/bin' | head -n1)
+          TARGET_STAGING="$LEDE_DIR/staging_dir/target-aarch64_generic_musl"
+          export STAGING_DIR="$LEDE_DIR/staging_dir"
+          export PATH="$TOOLCHAIN_BIN:$LEDE_DIR/staging_dir/host/bin:$PATH"
+          TARGET_CROSS="aarch64-openwrt-linux-musl-"
+
+          # Ensure bpftool is available (use host bpftool or build from kernel tree)
+          BPFTOOL_BIN=$(command -v bpftool || find /usr/lib/linux-tools* -name bpftool -type f -executable 2>/dev/null | head -n1 || true)
+          if [ -z "$BPFTOOL_BIN" ]; then
+            make -C "$LINUX_DIR/tools/bpf/bpftool" -j"$(nproc)"
+            BPFTOOL_BIN="$LINUX_DIR/tools/bpf/bpftool/bpftool"
+          fi
+          "$BPFTOOL_BIN" version
+
+          # 1. Build mimic.ko (kfunc) against the exact kernel build tree
+          PAHOLE_BIN=$(command -v pahole)
+          echo "Using pahole: $PAHOLE_BIN ($($PAHOLE_BIN --version))"
+          make -C "$LINUX_DIR" \
+            ARCH=arm64 \
+            CROSS_COMPILE="$TARGET_CROSS" \
+            M="$MIMIC_DIR/kmod" \
+            CHECKSUM_HACK=kfunc \
+            PAHOLE="$PAHOLE_BIN" \
+            modules
+          test -s "$MIMIC_DIR/kmod/mimic.ko"
+          modinfo "$MIMIC_DIR/kmod/mimic.ko" | tee report/modinfo.txt
+          readelf -S "$MIMIC_DIR/kmod/mimic.ko" | grep -F '.BTF'
+
+          # 2. Build mimic CLI (musl aarch64, CHECKSUM_HACK=kfunc, exact kernel BTF)
+          # Pass CFLAGS/BPF_CFLAGS/LDFLAGS via env so Makefile += appends required flags
+          env \
+            CFLAGS="-Os -I${TARGET_STAGING}/usr/include" \
+            LDFLAGS="-L${TARGET_STAGING}/usr/lib -Wl,-rpath-link=${TARGET_STAGING}/usr/lib" \
+            BPF_CFLAGS="-I${TARGET_STAGING}/usr/include" \
+            make -C "$MIMIC_DIR" build-cli \
+              MODE=release \
+              CC="${TARGET_CROSS}gcc" \
+              BPF_CC=clang \
+              BPFTOOL="$BPFTOOL_BIN" \
+              BPF_USE_SYSTEM_VMLINUX=1 \
+              KERNEL_VMLINUX="$LINUX_DIR/vmlinux" \
+              CHECKSUM_HACK=kfunc \
+              USE_LIBXDP=0 \
+              ARGP_STANDALONE=1 \
+              RUNTIME_DIR=/var/run/mimic
+          test -s "$MIMIC_DIR/out/mimic"
+          file "$MIMIC_DIR/out/mimic" | tee report/mimic-file.txt
+          readelf -d "$MIMIC_DIR/out/mimic" | grep NEEDED | tee report/mimic-needed.txt
+
+          mkdir -p out_mimic
+          cp "$MIMIC_DIR/out/mimic" "$MIMIC_DIR/kmod/mimic.ko" report/modinfo.txt out_mimic/
+          cp "$LINUX_DIR/.vermagic" out_mimic/vermagic.txt
+          cd out_mimic
+          sha256sum mimic mimic.ko > SHA256SUMS
+          ls -lh
+      - name: Publish Mimic Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIMIC_TAG: ${{ inputs.mimic_tag }}
+        run: |
+          tag="mimic-${MIMIC_TAG}"
+          {
+            echo "## MangoPi M28C Mimic ${MIMIC_TAG} (kfunc, OpenWrt aarch64 musl)"
+            echo ""
+            echo "- Workflow Run: #${GITHUB_RUN_NUMBER}"
+            echo "- Kernel vermagic: \`$(cat out_mimic/vermagic.txt)\`"
+            echo ""
+            echo "### modinfo mimic.ko"
+            echo '```text'
+            cat out_mimic/modinfo.txt
+            echo '```'
+          } > report/mimic-release-notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release delete "$tag" --yes --cleanup-tag
+          fi
+          gh release create "$tag" out_mimic/mimic out_mimic/mimic.ko out_mimic/SHA256SUMS out_mimic/modinfo.txt out_mimic/vermagic.txt \
+            --target "$GITHUB_SHA" \
+            --title "M28C Mimic ${MIMIC_TAG} (kfunc, Run #${GITHUB_RUN_NUMBER})" \
+            --notes-file report/mimic-release-notes.md
