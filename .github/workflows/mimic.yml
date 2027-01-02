@@ -216,8 +216,6 @@ jobs:
               CC="${TARGET_CROSS}gcc" \
               BPF_CC=clang \
               BPFTOOL="$BPFTOOL_BIN" \
-              BPF_USE_SYSTEM_VMLINUX=1 \
-              KERNEL_VMLINUX="$LINUX_DIR/vmlinux" \
               CHECKSUM_HACK=kfunc \
               USE_LIBXDP=0 \
               ARGP_STANDALONE=1 \
