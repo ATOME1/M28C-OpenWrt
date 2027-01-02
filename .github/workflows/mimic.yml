@@ -156,8 +156,9 @@ jobs:
           JOBS=$(nproc)
           make target/linux/download -j8
           make target/linux/compile -j"$JOBS"
-          LINUX_DIR=$(find build_dir/target-aarch64_generic_musl/linux-rockchip_armv8 -mindepth 1 -maxdepth 1 -type d -name 'linux-*' | head -n1)
-          test -d "$LINUX_DIR"
+          VERMAGIC_FILE=$(find build_dir/target-aarch64_generic_musl/linux-rockchip_armv8 -mindepth 2 -maxdepth 2 -type f -name '.vermagic' | head -n1)
+          test -f "$VERMAGIC_FILE"
+          LINUX_DIR=$(dirname "$VERMAGIC_FILE")
           vermagic=$(cat "$LINUX_DIR/.vermagic")
           echo "Built kernel dir: $LINUX_DIR"
           echo "Built .vermagic:  $vermagic"
@@ -188,7 +189,9 @@ jobs:
           git clone --depth 1 --branch "$MIMIC_TAG" https://github.com/hack3ric/mimic.git mimic-src
           MIMIC_DIR="$PWD/mimic-src"
           LEDE_DIR="$PWD/lede"
-          LINUX_DIR=$(find "$LEDE_DIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8" -mindepth 1 -maxdepth 1 -type d -name 'linux-*' | head -n1)
+          VERMAGIC_FILE=$(find "$LEDE_DIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8" -mindepth 2 -maxdepth 2 -type f -name '.vermagic' | head -n1)
+          test -f "$VERMAGIC_FILE"
+          LINUX_DIR=$(dirname "$VERMAGIC_FILE")
           TOOLCHAIN_BIN=$(find "$LEDE_DIR/staging_dir" -maxdepth 2 -type d -path '*/toolchain-aarch64_generic_*/bin' | head -n1)
           TARGET_STAGING="$LEDE_DIR/staging_dir/target-aarch64_generic_musl"
           export STAGING_DIR="$LEDE_DIR/staging_dir"

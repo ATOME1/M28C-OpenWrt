@@ -279,8 +279,10 @@ jobs:
             done
           )
 
-          LINUX_DIR=$(find "$LEDE_DIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8" -mindepth 1 -maxdepth 1 -type d -name 'linux-*' | head -n1)
-          test -d "$LINUX_DIR" || { echo "::error::Kernel build dir not found"; exit 1; }
+          VERMAGIC_FILE=$(find "$LEDE_DIR/build_dir/target-aarch64_generic_musl/linux-rockchip_armv8" -mindepth 2 -maxdepth 2 -type f -name '.vermagic' | head -n1)
+          test -f "$VERMAGIC_FILE" || { echo "::error::Kernel .vermagic not found"; exit 1; }
+          LINUX_DIR=$(dirname "$VERMAGIC_FILE")
+          echo "Kernel build dir: $LINUX_DIR"
           vermagic=$(cat "$LINUX_DIR/.vermagic")
           test -n "$vermagic" || { echo "::error::Empty kernel .vermagic"; exit 1; }
           grep -Fq "$vermagic" release/*m28c*.manifest || { echo "::error::vermagic $vermagic not found in base manifest"; exit 1; }
